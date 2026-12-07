@@ -13,8 +13,12 @@ export type GeoJsonFeature = {
 export type FieldBoundary = GeoJsonPolygon | GeoJsonFeature;
 
 const positionSchema = z.tuple([z.number().min(-180).max(180), z.number().min(-90).max(90)]);
-const linearRingSchema = z.array(positionSchema).min(4);
-const polygonSchema = z.object({ type: z.literal("Polygon"), coordinates: z.array(linearRingSchema).min(1) });
+// Limits stop a single request from sending a huge polygon that is slow to
+// store, hash, render and send to the satellite service.
+export const MAX_RING_VERTICES = 2_000;
+export const MAX_POLYGON_RINGS = 20;
+const linearRingSchema = z.array(positionSchema).min(4).max(MAX_RING_VERTICES);
+const polygonSchema = z.object({ type: z.literal("Polygon"), coordinates: z.array(linearRingSchema).min(1).max(MAX_POLYGON_RINGS) });
 const featureSchema = z.object({ type: z.literal("Feature"), properties: z.record(z.string(), z.unknown()).default({}), geometry: polygonSchema });
 
 export const fieldBoundarySchema = z.union([polygonSchema, featureSchema]).superRefine((value, ctx) => {
@@ -27,6 +31,12 @@ export const fieldBoundarySchema = z.union([polygonSchema, featureSchema]).super
   const last = outerRing[outerRing.length - 1];
   if (!first || !last || first[0] !== last[0] || first[1] !== last[1]) {
     ctx.addIssue({ code: "custom", message: "The field polygon must be closed." });
+    return;
+  }
+  // [a, a, a, a] is "closed" but has no area. Need 3+ different corners.
+  const distinct = new Set(outerRing.slice(0, -1).map(([longitude, latitude]) => `${longitude},${latitude}`));
+  if (distinct.size < 3) {
+    ctx.addIssue({ code: "custom", message: "The field boundary needs at least three distinct points." });
   }
 });
 

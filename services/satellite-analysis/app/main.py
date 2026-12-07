@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import hmac
 import html
 import math
 import os
@@ -17,7 +18,19 @@ from typing import Literal
 from fastapi import FastAPI, Header, HTTPException
 from pydantic import BaseModel, Field, field_validator
 
-app = FastAPI(title="AgriNova Satellite Analysis", version="1.0.0")
+# Interactive API docs are handy locally but advertise the API publicly; only
+# enable them when explicitly asked for.
+_docs_enabled = os.getenv("AGRINOVA_ENABLE_DOCS") == "1"
+app = FastAPI(
+    title="AgriNova Satellite Analysis",
+    version="1.0.0",
+    docs_url="/docs" if _docs_enabled else None,
+    redoc_url=None,
+    openapi_url="/openapi.json" if _docs_enabled else None,
+)
+
+MAX_RING_VERTICES = 2_000
+MAX_POLYGON_RINGS = 20
 
 
 class PolygonGeometry(BaseModel):
@@ -29,9 +42,19 @@ class PolygonGeometry(BaseModel):
     def ensure_closed_polygon(cls, coordinates: list[list[tuple[float, float]]]):
         if not coordinates or len(coordinates[0]) < 4:
             raise ValueError("A polygon needs at least four positions including the closing position.")
+        if len(coordinates) > MAX_POLYGON_RINGS or any(len(ring) > MAX_RING_VERTICES for ring in coordinates):
+            raise ValueError("The polygon has too many rings or vertices.")
+        for ring in coordinates:
+            for longitude, latitude in ring:
+                if not (math.isfinite(longitude) and math.isfinite(latitude)):
+                    raise ValueError("Coordinates must be finite numbers.")
+                if not (-180 <= longitude <= 180 and -90 <= latitude <= 90):
+                    raise ValueError("Coordinates must be [longitude, latitude] within valid ranges.")
         ring = coordinates[0]
         if ring[0] != ring[-1]:
             raise ValueError("The polygon ring must be closed.")
+        if len(set(ring[:-1])) < 3:
+            raise ValueError("The polygon needs at least three distinct points.")
         return coordinates
 
 
@@ -114,15 +137,28 @@ def analyze_simulation(request: AnalysisRequest) -> AnalysisResponse:
 
 
 def validate_service_key(service_key: str | None):
+    """Fail closed: with no key configured the service refuses every request.
+
+    The old check skipped validation when AGRINOVA_SERVICE_KEY was unset, so a
+    deployment that forgot the variable was open to the whole internet (and, in
+    earth_engine mode, would spend your Earth Engine quota for anyone).
+    For local experiments only, set AGRINOVA_ALLOW_NO_KEY=1.
+    """
     expected = os.getenv("AGRINOVA_SERVICE_KEY", "")
-    if expected and service_key != expected:
+    if not expected:
+        if os.getenv("AGRINOVA_ALLOW_NO_KEY") == "1":
+            return
+        raise HTTPException(status_code=503, detail="Satellite service key is not configured.")
+    # compare_digest takes the same time whether the first or last character is wrong,
+    # so the key can't be guessed one character at a time by timing responses.
+    if not service_key or not hmac.compare_digest(service_key.encode("utf-8"), expected.encode("utf-8")):
         raise HTTPException(status_code=401, detail="Invalid satellite service key.")
 
 
 @app.get("/healthz")
-def healthz(service_key: str | None = Header(default=None, alias="X-AgriNova-Service-Key")):
-    validate_service_key(service_key)
-    return {"status": "ok", "mode": os.getenv("SATELLITE_MODE", "simulation")}
+def healthz():
+    # Public liveness probe for Cloud Run; reveals nothing about configuration.
+    return {"status": "ok"}
 
 
 @app.post("/v1/analyze", response_model=AnalysisResponse)
@@ -131,6 +167,8 @@ def analyze(request: AnalysisRequest, service_key: str | None = Header(default=N
     mode = os.getenv("SATELLITE_MODE", "simulation")
     if mode == "simulation":
         return analyze_simulation(request)
+    if mode != "earth_engine":
+        raise HTTPException(status_code=500, detail="Unsupported SATELLITE_MODE.")
     # The real Earth Engine implementation is intentionally isolated from the simulator.
     # It will be enabled only when the Cloud Run service has a registered project identity.
     from app.providers.earth_engine import analyze_earth_engine

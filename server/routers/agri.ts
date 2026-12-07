@@ -21,7 +21,8 @@ import { alerts, farms, fields, scheduledJobs } from "../../drizzle/schema";
 import { getDb } from "../db";
 import { parse as parseCookie } from "cookie";
 import { COOKIE_NAME } from "@shared/const";
-import { createHeartbeatJob } from "../_core/heartbeat";
+import { createHeartbeatJob, deleteHeartbeatJob } from "../_core/heartbeat";
+import { enforceRateLimit } from "../_core/rateLimit";
 import { adminProcedure } from "../_core/trpc";
 import { protectedProcedure, router } from "../_core/trpc";
 
@@ -40,6 +41,35 @@ const fieldInput = z.object({
   location: z.string().trim().max(255).optional(),
 });
 
+const MINUTE = 60_000;
+const HOUR = 60 * MINUTE;
+const DAY = 24 * HOUR;
+
+/** Per-user limits for actions that cost money (LLM, external APIs) or grow the database. */
+export const RATE_LIMITS = {
+  recommendation: { limit: 10, windowMs: HOUR },
+  weatherRefresh: { limit: 30, windowMs: HOUR },
+  satelliteAnalyze: { limit: 20, windowMs: HOUR },
+  manualReading: { limit: 60, windowMs: HOUR },
+  fieldWrite: { limit: 60, windowMs: HOUR },
+  irrigationRecord: { limit: 120, windowMs: HOUR },
+} as const;
+
+function limit(userId: number, action: keyof typeof RATE_LIMITS) {
+  const { limit: max, windowMs } = RATE_LIMITS[action];
+  enforceRateLimit(`${action}:${userId}`, max, windowMs);
+}
+
+/**
+ * An irrigation can't happen in the future (small clock-skew allowance), and a
+ * future date would make the stress engine think the field was "just watered"
+ * and hide real water stress. Very old dates are almost certainly typos.
+ */
+export const irrigationTimeSchema = z
+  .date()
+  .refine(value => value.getTime() <= Date.now() + 5 * MINUTE, "Irrigation time cannot be in the future.")
+  .refine(value => value.getTime() >= Date.now() - 366 * DAY, "Irrigation time must be within the last year.");
+
 export function requireOwned<T>(value: T | undefined, message = "This field was not found or is not available to this account.") {
   if (!value) throw new TRPCError({ code: "NOT_FOUND", message });
   return value;
@@ -52,10 +82,16 @@ export const agriRouter = router({
     detail: protectedProcedure.input(z.object({ fieldId: z.number().int().positive() })).query(async ({ ctx, input }) =>
       requireOwned(await getFieldSummary(ctx.user.id, input.fieldId)),
     ),
-    create: protectedProcedure.input(fieldInput).mutation(({ ctx, input }) => createField(ctx.user.id, input)),
+    create: protectedProcedure.input(fieldInput).mutation(({ ctx, input }) => {
+      limit(ctx.user.id, "fieldWrite");
+      return createField(ctx.user.id, input);
+    }),
     update: protectedProcedure
       .input(z.object({ fieldId: z.number().int().positive(), values: fieldInput.partial().refine(values => Object.keys(values).length > 0) }))
-      .mutation(async ({ ctx, input }) => requireOwned(await updateField(ctx.user.id, input.fieldId, input.values))),
+      .mutation(async ({ ctx, input }) => {
+        limit(ctx.user.id, "fieldWrite");
+        return requireOwned(await updateField(ctx.user.id, input.fieldId, input.values));
+      }),
     delete: protectedProcedure.input(z.object({ fieldId: z.number().int().positive() })).mutation(async ({ ctx, input }) => {
       const deleted = await deleteField(ctx.user.id, input.fieldId);
       if (!deleted) throw new TRPCError({ code: "NOT_FOUND", message: "This field was not found or is not available to this account." });
@@ -72,7 +108,10 @@ export const agriRouter = router({
           humidityPercent: z.number().min(0).max(100),
         }),
       )
-      .mutation(async ({ ctx, input }) => requireOwned(await recordManualReading(ctx.user.id, input))),
+      .mutation(async ({ ctx, input }) => {
+        limit(ctx.user.id, "manualReading");
+        return requireOwned(await recordManualReading(ctx.user.id, input));
+      }),
   }),
   stress: router({
     history: protectedProcedure.input(z.object({ fieldId: z.number().int().positive() })).query(async ({ ctx, input }) =>
@@ -87,19 +126,23 @@ export const agriRouter = router({
       .input(
         z.object({
           fieldId: z.number().int().positive(),
-          occurredAt: z.date(),
+          occurredAt: irrigationTimeSchema,
           durationMinutes: z.number().int().positive().max(1_440),
           waterVolumeLiters: z.number().positive().max(100_000_000),
           method: irrigationMethodSchema,
           notes: z.string().trim().max(2_000).optional(),
         }),
       )
-      .mutation(async ({ ctx, input }) => requireOwned(await recordIrrigation(ctx.user.id, input))),
+      .mutation(async ({ ctx, input }) => {
+        limit(ctx.user.id, "irrigationRecord");
+        return requireOwned(await recordIrrigation(ctx.user.id, input));
+      }),
   }),
   weather: router({
     refresh: protectedProcedure.input(z.object({ fieldId: z.number().int().positive() })).mutation(async ({ ctx, input }) => {
       const summary = await getFieldSummary(ctx.user.id, input.fieldId);
       if (!summary) throw new TRPCError({ code: "NOT_FOUND", message: "This field was not found or is not available to this account." });
+      limit(ctx.user.id, "weatherRefresh");
       return refreshFieldWeather(summary.field);
     }),
     latest: protectedProcedure.input(z.object({ fieldId: z.number().int().positive() })).query(async ({ ctx, input }) => {
@@ -112,9 +155,10 @@ export const agriRouter = router({
     latest: protectedProcedure.input(z.object({ fieldId: z.number().int().positive() })).query(async ({ ctx, input }) =>
       requireOwned(await getLatestRecommendation(ctx.user.id, input.fieldId)),
     ),
-    generate: protectedProcedure.input(z.object({ fieldId: z.number().int().positive() })).mutation(async ({ ctx, input }) =>
-      requireOwned(await createAiRecommendation(ctx.user.id, input.fieldId)),
-    ),
+    generate: protectedProcedure.input(z.object({ fieldId: z.number().int().positive() })).mutation(async ({ ctx, input }) => {
+      limit(ctx.user.id, "recommendation");
+      return requireOwned(await createAiRecommendation(ctx.user.id, input.fieldId));
+    }),
   }),
   satellite: router({
     latest: protectedProcedure
@@ -126,7 +170,10 @@ export const agriRouter = router({
       }),
     analyze: protectedProcedure
       .input(z.object({ fieldId: z.number().int().positive(), indexType: satelliteIndexSchema }))
-      .mutation(async ({ ctx, input }) => requireOwned(await analyzeFieldSatellite(ctx.user.id, input.fieldId, input.indexType))),
+      .mutation(async ({ ctx, input }) => {
+        limit(ctx.user.id, "satelliteAnalyze");
+        return requireOwned(await analyzeFieldSatellite(ctx.user.id, input.fieldId, input.indexType));
+      }),
   }),
   alerts: router({
     list: protectedProcedure.query(async ({ ctx }) => {
@@ -172,6 +219,12 @@ export const agriRouter = router({
       );
       const [existing] = await db.select().from(scheduledJobs).where(eq(scheduledJobs.jobKey, "daily-stress-summary")).limit(1);
       if (existing) {
+        // The old cron job would otherwise keep firing forever as an "orphan".
+        if (existing.scheduleCronTaskUid && existing.scheduleCronTaskUid !== job.taskUid) {
+          await deleteHeartbeatJob(existing.scheduleCronTaskUid, sessionToken).catch(error =>
+            console.warn("[Automation] Could not delete the previous daily-summary job", error),
+          );
+        }
         await db.update(scheduledJobs).set({ scheduleCronTaskUid: job.taskUid, lastRunDate: null }).where(eq(scheduledJobs.id, existing.id));
       } else {
         await db.insert(scheduledJobs).values({ jobKey: "daily-stress-summary", scheduleCronTaskUid: job.taskUid });
