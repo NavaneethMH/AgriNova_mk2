@@ -57,7 +57,7 @@ export const RATE_LIMITS = {
 
 function limit(userId: number, action: keyof typeof RATE_LIMITS) {
   const { limit: max, windowMs } = RATE_LIMITS[action];
-  enforceRateLimit(`${action}:${userId}`, max, windowMs);
+  return enforceRateLimit(`${action}:${userId}`, max, windowMs);
 }
 
 /**
@@ -82,14 +82,14 @@ export const agriRouter = router({
     detail: protectedProcedure.input(z.object({ fieldId: z.number().int().positive() })).query(async ({ ctx, input }) =>
       requireOwned(await getFieldSummary(ctx.user.id, input.fieldId)),
     ),
-    create: protectedProcedure.input(fieldInput).mutation(({ ctx, input }) => {
-      limit(ctx.user.id, "fieldWrite");
+    create: protectedProcedure.input(fieldInput).mutation(async ({ ctx, input }) => {
+      await limit(ctx.user.id, "fieldWrite");
       return createField(ctx.user.id, input);
     }),
     update: protectedProcedure
       .input(z.object({ fieldId: z.number().int().positive(), values: fieldInput.partial().refine(values => Object.keys(values).length > 0) }))
       .mutation(async ({ ctx, input }) => {
-        limit(ctx.user.id, "fieldWrite");
+        await limit(ctx.user.id, "fieldWrite");
         return requireOwned(await updateField(ctx.user.id, input.fieldId, input.values));
       }),
     delete: protectedProcedure.input(z.object({ fieldId: z.number().int().positive() })).mutation(async ({ ctx, input }) => {
@@ -109,7 +109,7 @@ export const agriRouter = router({
         }),
       )
       .mutation(async ({ ctx, input }) => {
-        limit(ctx.user.id, "manualReading");
+        await limit(ctx.user.id, "manualReading");
         return requireOwned(await recordManualReading(ctx.user.id, input));
       }),
   }),
@@ -134,7 +134,7 @@ export const agriRouter = router({
         }),
       )
       .mutation(async ({ ctx, input }) => {
-        limit(ctx.user.id, "irrigationRecord");
+        await limit(ctx.user.id, "irrigationRecord");
         return requireOwned(await recordIrrigation(ctx.user.id, input));
       }),
   }),
@@ -142,7 +142,7 @@ export const agriRouter = router({
     refresh: protectedProcedure.input(z.object({ fieldId: z.number().int().positive() })).mutation(async ({ ctx, input }) => {
       const summary = await getFieldSummary(ctx.user.id, input.fieldId);
       if (!summary) throw new TRPCError({ code: "NOT_FOUND", message: "This field was not found or is not available to this account." });
-      limit(ctx.user.id, "weatherRefresh");
+      await limit(ctx.user.id, "weatherRefresh");
       return refreshFieldWeather(summary.field);
     }),
     latest: protectedProcedure.input(z.object({ fieldId: z.number().int().positive() })).query(async ({ ctx, input }) => {
@@ -156,7 +156,7 @@ export const agriRouter = router({
       requireOwned(await getLatestRecommendation(ctx.user.id, input.fieldId)),
     ),
     generate: protectedProcedure.input(z.object({ fieldId: z.number().int().positive() })).mutation(async ({ ctx, input }) => {
-      limit(ctx.user.id, "recommendation");
+      await limit(ctx.user.id, "recommendation");
       return requireOwned(await createAiRecommendation(ctx.user.id, input.fieldId));
     }),
   }),
@@ -171,7 +171,7 @@ export const agriRouter = router({
     analyze: protectedProcedure
       .input(z.object({ fieldId: z.number().int().positive(), indexType: satelliteIndexSchema }))
       .mutation(async ({ ctx, input }) => {
-        limit(ctx.user.id, "satelliteAnalyze");
+        await limit(ctx.user.id, "satelliteAnalyze");
         return requireOwned(await analyzeFieldSatellite(ctx.user.id, input.fieldId, input.indexType));
       }),
   }),

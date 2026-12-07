@@ -16,6 +16,15 @@ export function requireJsonForTrpcWrites(req: Request, res: Response, next: Next
   if (!contentType.toLowerCase().startsWith("application/json")) {
     return res.status(415).json({ error: "Content-Type must be application/json" });
   }
+  // Second layer: modern browsers stamp every request with Sec-Fetch-Site and
+  // page scripts cannot change it. Our own app always calls its own origin
+  // ("same-origin"), even inside the Manus preview iframe. "same-site" is
+  // rejected on purpose: a different *.manus.space app counts as the same
+  // site, so SameSite cookies would not stop it, but this check does.
+  const fetchSite = req.headers["sec-fetch-site"];
+  if (typeof fetchSite === "string" && fetchSite !== "same-origin" && fetchSite !== "none") {
+    return res.status(403).json({ error: "Cross-site requests are not allowed" });
+  }
   return next();
 }
 

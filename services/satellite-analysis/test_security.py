@@ -29,6 +29,8 @@ def main() -> None:
     # Out-of-range coordinates, degenerate polygon, and oversized polygon are rejected.
     assert client.post("/v1/analyze", json=body([[500, 12], [77.59, 12.96], [77.59, 12.97], [500, 12]]), headers=headers).status_code == 422
     assert client.post("/v1/analyze", json=body([[1, 1], [1, 1], [1, 1], [1, 1]]), headers=headers).status_code == 422
+    bowtie = [[0, 0], [1, 1], [1, 0], [0, 1], [0, 0]]
+    assert client.post("/v1/analyze", json=body(bowtie), headers=headers).status_code == 422
     huge = [[77.0 + i * 1e-6, 12.0] for i in range(2_500)] + [[77.0, 12.0]]
     assert client.post("/v1/analyze", json=body(huge), headers=headers).status_code == 422
 

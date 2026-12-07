@@ -31,6 +31,46 @@ app = FastAPI(
 
 MAX_RING_VERTICES = 2_000
 MAX_POLYGON_RINGS = 20
+MAX_TOTAL_VERTICES = 5_000
+
+
+def _orientation(a, b, c) -> int:
+    value = (b[1] - a[1]) * (c[0] - b[0]) - (b[0] - a[0]) * (c[1] - b[1])
+    if abs(value) < 1e-18:
+        return 0
+    return 1 if value > 0 else 2
+
+
+def _on_segment(p, q, r) -> bool:
+    return min(p[0], r[0]) <= q[0] <= max(p[0], r[0]) and min(p[1], r[1]) <= q[1] <= max(p[1], r[1])
+
+
+def _segments_intersect(p1, q1, p2, q2) -> bool:
+    o1, o2 = _orientation(p1, q1, p2), _orientation(p1, q1, q2)
+    o3, o4 = _orientation(p2, q2, p1), _orientation(p2, q2, q1)
+    if o1 != o2 and o3 != o4:
+        return True
+    return (
+        (o1 == 0 and _on_segment(p1, p2, q1))
+        or (o2 == 0 and _on_segment(p1, q2, q1))
+        or (o3 == 0 and _on_segment(p2, p1, q2))
+        or (o4 == 0 and _on_segment(p2, q1, q2))
+    )
+
+
+def ring_self_intersects(ring) -> bool:
+    """Same rule as shared/polygon.ts in the web app: non-neighbouring edges must not touch."""
+    points = ring[:-1] if len(ring) > 1 and ring[0] == ring[-1] else ring
+    count = len(points)
+    if count < 4:
+        return False
+    for i in range(count):
+        for j in range(i + 1, count):
+            if (j + 1) % count == i or (i + 1) % count == j:
+                continue
+            if _segments_intersect(points[i], points[(i + 1) % count], points[j], points[(j + 1) % count]):
+                return True
+    return False
 
 
 class PolygonGeometry(BaseModel):
@@ -55,6 +95,10 @@ class PolygonGeometry(BaseModel):
             raise ValueError("The polygon ring must be closed.")
         if len(set(ring[:-1])) < 3:
             raise ValueError("The polygon needs at least three distinct points.")
+        if sum(len(r) for r in coordinates) > MAX_TOTAL_VERTICES:
+            raise ValueError("The polygon has too many vertices.")
+        if any(ring_self_intersects(r) for r in coordinates):
+            raise ValueError("The polygon edges cross over each other.")
         return coordinates
 
 

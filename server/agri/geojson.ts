@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { ringSelfIntersects } from "@shared/polygon";
 
 export type GeoJsonPosition = [number, number];
 export type GeoJsonPolygon = {
@@ -17,6 +18,8 @@ const positionSchema = z.tuple([z.number().min(-180).max(180), z.number().min(-9
 // store, hash, render and send to the satellite service.
 export const MAX_RING_VERTICES = 2_000;
 export const MAX_POLYGON_RINGS = 20;
+/** Total across all rings, so the self-intersection check stays fast. */
+export const MAX_TOTAL_VERTICES = 5_000;
 const linearRingSchema = z.array(positionSchema).min(4).max(MAX_RING_VERTICES);
 const polygonSchema = z.object({ type: z.literal("Polygon"), coordinates: z.array(linearRingSchema).min(1).max(MAX_POLYGON_RINGS) });
 const featureSchema = z.object({ type: z.literal("Feature"), properties: z.record(z.string(), z.unknown()).default({}), geometry: polygonSchema });
@@ -37,6 +40,15 @@ export const fieldBoundarySchema = z.union([polygonSchema, featureSchema]).super
   const distinct = new Set(outerRing.slice(0, -1).map(([longitude, latitude]) => `${longitude},${latitude}`));
   if (distinct.size < 3) {
     ctx.addIssue({ code: "custom", message: "The field boundary needs at least three distinct points." });
+    return;
+  }
+  const rings = value.type === "Feature" ? value.geometry.coordinates : value.coordinates;
+  if (rings.reduce((total, ring) => total + ring.length, 0) > MAX_TOTAL_VERTICES) {
+    ctx.addIssue({ code: "custom", message: "The field boundary has too many points." });
+    return;
+  }
+  if (rings.some(ring => ringSelfIntersects(ring))) {
+    ctx.addIssue({ code: "custom", message: "The field boundary crosses over itself. Redraw it so the edges do not cross." });
   }
 });
 

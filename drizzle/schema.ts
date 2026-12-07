@@ -230,6 +230,21 @@ export const scheduledJobs = mysqlTable("scheduledJobs", {
   updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
 });
 
+/**
+ * Per-user request counters for rate limiting. Stored in the database so the
+ * limits survive server restarts and are shared by every server instance.
+ * One row per (action, user, time window); old rows are deleted periodically.
+ */
+export const rateLimitCounters = mysqlTable(
+  "rateLimitCounters",
+  {
+    bucketKey: varchar("bucketKey", { length: 191 }).primaryKey(),
+    hits: int("hits").default(0).notNull(),
+    expiresAt: timestamp("expiresAt").notNull(),
+  },
+  table => [index("rate_limit_expires_idx").on(table.expiresAt)],
+);
+
 export type User = typeof users.$inferSelect;
 export type InsertUser = typeof users.$inferInsert;
 export type Field = typeof fields.$inferSelect;

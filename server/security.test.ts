@@ -25,16 +25,28 @@ describe("rate limiter", () => {
 });
 
 describe("CSRF guard", () => {
-  function run(method: string, contentType?: string) {
+  function run(method: string, contentType?: string, fetchSite?: string) {
     const next = vi.fn();
     const res = { status: vi.fn().mockReturnThis(), json: vi.fn().mockReturnThis() };
-    requireJsonForTrpcWrites({ method, headers: contentType ? { "content-type": contentType } : {} } as never, res as never, next);
+    const headers: Record<string, string> = {};
+    if (contentType) headers["content-type"] = contentType;
+    if (fetchSite) headers["sec-fetch-site"] = fetchSite;
+    requireJsonForTrpcWrites({ method, headers } as never, res as never, next);
     return { next, res };
   }
 
   it("lets JSON writes and GET reads through", () => {
     expect(run("POST", "application/json").next).toHaveBeenCalled();
     expect(run("GET").next).toHaveBeenCalled();
+  });
+
+  it("rejects JSON writes the browser marks as cross-site or from a sibling subdomain", () => {
+    expect(run("POST", "application/json", "same-origin").next).toHaveBeenCalled();
+    for (const site of ["cross-site", "same-site"]) {
+      const { next, res } = run("POST", "application/json", site);
+      expect(next).not.toHaveBeenCalled();
+      expect(res.status).toHaveBeenCalledWith(403);
+    }
   });
 
   it("rejects writes a cross-site HTML form could send", () => {
@@ -152,5 +164,35 @@ describe("session secret", () => {
     expect((await sdk.verifySession(token))?.openId).toBe("user-1");
     ENV.appId = "some-other-app";
     expect(await sdk.verifySession(token)).toBeNull();
+  });
+});
+
+describe("self-crossing field boundaries", () => {
+  it("detects a bow-tie but accepts normal shapes", async () => {
+    const { ringSelfIntersects } = await import("@shared/polygon");
+    expect(ringSelfIntersects([[0, 0], [1, 1], [1, 0], [0, 1], [0, 0]])).toBe(true);
+    expect(ringSelfIntersects([[0, 0], [1, 0], [1, 1], [0, 1], [0, 0]])).toBe(false);
+    // Concave "L" shape is fine.
+    expect(ringSelfIntersects([[0, 0], [2, 0], [2, 1], [1, 1], [1, 2], [0, 2], [0, 0]])).toBe(false);
+    // An edge that doubles back onto another edge counts as touching.
+    expect(ringSelfIntersects([[0, 0], [2, 0], [2, 1], [1, 0], [0, 1], [0, 0]])).toBe(true);
+  });
+
+  it("is rejected by the server's boundary schema", () => {
+    const bowtie = { type: "Polygon", coordinates: [[[0, 0], [1, 1], [1, 0], [0, 1], [0, 0]]] };
+    const result = fieldBoundarySchema.safeParse(bowtie);
+    expect(result.success).toBe(false);
+  });
+
+  it("checks a max-size polygon quickly", async () => {
+    const { ringSelfIntersects } = await import("@shared/polygon");
+    const ring: [number, number][] = Array.from({ length: MAX_RING_VERTICES - 1 }, (_, index) => {
+      const angle = (index / (MAX_RING_VERTICES - 1)) * Math.PI * 2;
+      return [77 + Math.cos(angle) * 0.01, 12 + Math.sin(angle) * 0.01];
+    });
+    ring.push(ring[0]!);
+    const started = Date.now();
+    expect(ringSelfIntersects(ring)).toBe(false);
+    expect(Date.now() - started).toBeLessThan(1_500);
   });
 });
