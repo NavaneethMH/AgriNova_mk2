@@ -1,4 +1,4 @@
-import { and, desc, eq } from "drizzle-orm";
+import { and, desc, eq, gte } from "drizzle-orm";
 import {
   alerts,
   farms,
@@ -26,8 +26,49 @@ export type FieldInput = {
   location?: string;
 };
 
-function dbUnavailable() {
+function dbUnavailable(): never {
   throw new Error("The AgriNova data store is not available.");
+}
+
+/** A rain forecast older than this no longer says anything about the next two days. */
+export const WEATHER_MAX_AGE_MS = 24 * 60 * 60 * 1_000;
+/** Don't repeat the same kind of alert for a field more often than this. */
+export const ALERT_DEDUPE_WINDOW_MS = 12 * 60 * 60 * 1_000;
+
+/** Rain forecast to use for the stress model, or 0 if the stored forecast is stale/missing. */
+export function usableForecastRainfall(weather: { recordedAt: Date; forecastRainfallMm: number } | undefined, now = new Date()) {
+  if (!weather) return 0;
+  if (now.getTime() - weather.recordedAt.getTime() > WEATHER_MAX_AGE_MS) return 0;
+  return weather.forecastRainfallMm;
+}
+
+type AlertInput = typeof alerts.$inferInsert;
+
+/**
+ * Inserts an alert unless the same field already got an alert of the same type
+ * and severity recently. Without this, every manual reading created a new
+ * alert and the alerts page filled up with duplicates.
+ */
+export async function insertAlertIfNew(alert: AlertInput, windowMs = ALERT_DEDUPE_WINDOW_MS) {
+  const db = await getDb();
+  if (!db) dbUnavailable();
+  const since = new Date(Date.now() - windowMs);
+  const [existing] = await db!
+    .select({ id: alerts.id })
+    .from(alerts)
+    .where(
+      and(
+        eq(alerts.fieldId, alert.fieldId),
+        eq(alerts.type, alert.type),
+        eq(alerts.severity, alert.severity),
+        eq(alerts.isRead, false),
+        gte(alerts.createdAt, since),
+      ),
+    )
+    .limit(1);
+  if (existing) return false;
+  await db!.insert(alerts).values(alert);
+  return true;
 }
 
 export async function getOrCreateFarm(userId: number, farmName = "My Farm", location?: string) {
@@ -170,9 +211,13 @@ export async function getFieldSummary(userId: number, fieldId: number) {
 export async function getDashboard(userId: number) {
   const fieldRows = await listFieldsForUser(userId);
   const summaries = await Promise.all(
-    fieldRows.map(async row => ({ farmName: row.farmName, ...(await getFieldSummary(userId, row.field.id))! })),
+    fieldRows.map(async row => {
+      const summary = await getFieldSummary(userId, row.field.id);
+      return summary ? { farmName: row.farmName, ...summary } : null;
+    }),
   );
-  return summaries;
+  // A field deleted while this request ran has no summary; skip it instead of returning a broken row.
+  return summaries.filter((summary): summary is NonNullable<typeof summary> => summary !== null);
 }
 
 export async function recordManualReading(
@@ -187,11 +232,13 @@ export async function recordManualReading(
   const deviceId = `manual-field-${field.id}`;
   let [sensor] = await db!.select().from(sensors).where(eq(sensors.deviceId, deviceId)).limit(1);
   if (!sensor) {
-    const [created] = await db!
+    // Two readings submitted at the same moment could both try to create the
+    // sensor and the second would crash on the unique deviceId; upsert instead.
+    await db!
       .insert(sensors)
       .values({ fieldId: field.id, sensorType: "manual", deviceId, lastSeenAt: new Date() })
-      .$returningId();
-    [sensor] = await db!.select().from(sensors).where(eq(sensors.id, created.id)).limit(1);
+      .onDuplicateKeyUpdate({ set: { lastSeenAt: new Date() } });
+    [sensor] = await db!.select().from(sensors).where(eq(sensors.deviceId, deviceId)).limit(1);
   }
   if (!sensor) throw new Error("Unable to prepare a manual sensor for this field.");
 
@@ -223,7 +270,7 @@ export async function recordManualReading(
   const hoursSinceIrrigation = lastIrrigation[0]
     ? Math.max(0, (now.getTime() - lastIrrigation[0].occurredAt.getTime()) / 3_600_000)
     : 96;
-  const forecastRainfallMm = latestWeather[0]?.forecastRainfallMm ?? 0;
+  const forecastRainfallMm = usableForecastRainfall(latestWeather[0], now);
   const result = calculateStress({
     soilMoisture: input.soilMoisture,
     temperatureC: input.temperatureC,
@@ -258,7 +305,7 @@ export async function recordManualReading(
   });
 
   if (result.level === "moderate" || result.level === "severe") {
-    await db!.insert(alerts).values({
+    await insertAlertIfNew({
       fieldId: field.id,
       type: "stress",
       severity: result.level,
@@ -266,7 +313,7 @@ export async function recordManualReading(
     });
   }
   if (needsIrrigationReminder(result.level, advice.optimalTimingWindow)) {
-    await db!.insert(alerts).values({
+    await insertAlertIfNew({
       fieldId: field.id,
       type: "irrigation",
       severity: result.level,

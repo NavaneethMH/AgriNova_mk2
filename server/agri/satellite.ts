@@ -1,4 +1,5 @@
-import { desc, eq } from "drizzle-orm";
+import { and, desc, eq } from "drizzle-orm";
+import { z } from "zod";
 import { satelliteAnalyses } from "../../drizzle/schema";
 import { ENV } from "../_core/env";
 import { getDb } from "../db";
@@ -39,11 +40,38 @@ export function simulateSatelliteAnalysis(boundary: FieldBoundary, indexType: Sa
   return { provider: "sentinel-2-simulated", indexType, overlayUrl: simulatedOverlay(boundary, indexType, bounds, meanValue), bounds, meanValue, acquiredAt: new Date().toISOString(), cloudPercent: Number((6 + Math.abs(meanValue) * 17).toFixed(1)), mode: "simulation" };
 }
 
+/**
+ * Never trust the remote service blindly: its answer is stored and the overlay
+ * URL is loaded in every user's browser. Only allow https images or inline
+ * raster/SVG data URLs, finite numbers, and the index type we asked for.
+ */
+const finite = z.number().finite();
+const remoteResponseSchema = z.object({
+  provider: z.string().min(1).max(80),
+  indexType: z.enum(["ndvi", "ndwi"]),
+  overlayUrl: z
+    .string()
+    .max(2_000_000)
+    .refine(value => /^https:\/\//i.test(value) || /^data:image\/(png|jpeg|webp|svg\+xml);base64,/i.test(value), "Unsupported overlay URL."),
+  bounds: z.object({ north: finite.min(-90).max(90), south: finite.min(-90).max(90), east: finite.min(-180).max(180), west: finite.min(-180).max(180) }),
+  meanValue: finite.min(-1).max(1),
+  acquiredAt: z.string().refine(value => !Number.isNaN(Date.parse(value)), "Invalid acquisition date."),
+  cloudPercent: finite.min(0).max(100),
+  mode: z.enum(["simulation", "earth_engine"]),
+});
+
+export function parseRemoteSatelliteResponse(payload: unknown, expectedIndex: SatelliteIndexType): SatelliteResponse {
+  const parsed = remoteResponseSchema.safeParse(payload);
+  if (!parsed.success) throw new Error("The satellite service returned an invalid response.");
+  if (parsed.data.indexType !== expectedIndex) throw new Error("The satellite service returned the wrong index type.");
+  return parsed.data;
+}
+
 async function remoteOrSimulated(boundary: FieldBoundary, indexType: SatelliteIndexType) {
   if (!/^https:\/\//.test(ENV.satelliteAnalysisUrl)) return simulateSatelliteAnalysis(boundary, indexType);
   const response = await fetch(`${ENV.satelliteAnalysisUrl.replace(/\/$/, "")}/v1/analyze`, { method: "POST", headers: { "Content-Type": "application/json", ...(ENV.satelliteAnalysisApiKey ? { "X-AgriNova-Service-Key": ENV.satelliteAnalysisApiKey } : {}) }, body: JSON.stringify({ boundary, indexType }), signal: AbortSignal.timeout(20_000) });
   if (!response.ok) throw new Error(`Satellite service returned ${response.status}.`);
-  return response.json() as Promise<SatelliteResponse>;
+  return parseRemoteSatelliteResponse(await response.json(), indexType);
 }
 
 export async function analyzeFieldSatellite(userId: number, fieldId: number, indexType: SatelliteIndexType) {
@@ -54,4 +82,18 @@ export async function analyzeFieldSatellite(userId: number, fieldId: number, ind
   const [stored] = await db.select().from(satelliteAnalyses).where(eq(satelliteAnalyses.id, created.id)).limit(1); return stored;
 }
 
-export async function getLatestSatelliteAnalysis(userId: number, fieldId: number, indexType: SatelliteIndexType) { const field = await getOwnedField(userId, fieldId); if (!field) return undefined; const db = await getDb(); if (!db) throw new Error("The AgriNova data store is not available."); const [analysis] = await db.select().from(satelliteAnalyses).where(eq(satelliteAnalyses.fieldId, fieldId)).orderBy(desc(satelliteAnalyses.createdAt)).limit(10); return analysis?.indexType === indexType ? analysis : (await db.select().from(satelliteAnalyses).where(eq(satelliteAnalyses.fieldId, fieldId)).orderBy(desc(satelliteAnalyses.createdAt)).limit(10)).find(item => item.indexType === indexType) ?? null; }
+export async function getLatestSatelliteAnalysis(userId: number, fieldId: number, indexType: SatelliteIndexType) {
+  const field = await getOwnedField(userId, fieldId);
+  if (!field) return undefined;
+  const db = await getDb();
+  if (!db) throw new Error("The AgriNova data store is not available.");
+  // Filter by index type in SQL. The old version looked only at the newest 10
+  // rows, so after 10 NDWI runs the latest NDVI result "disappeared".
+  const [analysis] = await db
+    .select()
+    .from(satelliteAnalyses)
+    .where(and(eq(satelliteAnalyses.fieldId, fieldId), eq(satelliteAnalyses.indexType, indexType)))
+    .orderBy(desc(satelliteAnalyses.createdAt))
+    .limit(1);
+  return analysis ?? null;
+}

@@ -1,5 +1,5 @@
-import { desc, eq } from "drizzle-orm";
-import { and, gte } from "drizzle-orm";
+import { TRPCError } from "@trpc/server";
+import { and, desc, eq, gte } from "drizzle-orm";
 import { alerts, recommendations, type StressLevel } from "../../drizzle/schema";
 import { invokeLLM } from "../_core/llm";
 import { getDb } from "../db";
@@ -28,23 +28,43 @@ const recommendationSchema = {
   additionalProperties: false,
 };
 
+/** Max lengths match the database columns, so a long AI answer can't crash the insert. */
+const LIMITS = { reasoning: 700, suggestedWaterVolume: 160, optimalTimingWindow: 160, irrigationMethod: 80 } as const;
+/** A recommendation built on a reading older than this would be misleading. */
+export const READING_MAX_AGE_MS = 48 * 60 * 60 * 1_000;
+
+const clip = (value: string, max: number) => {
+  const trimmed = value.trim();
+  return trimmed.length > max ? `${trimmed.slice(0, max - 1)}…` : trimmed;
+};
+
 export function parseRecommendation(content: unknown): Recommendation {
   if (typeof content !== "string") throw new Error("The AI returned an unsupported response format.");
-  const parsed = JSON.parse(content) as Partial<Recommendation>;
+  let parsed: Partial<Recommendation>;
+  try {
+    parsed = JSON.parse(content) as Partial<Recommendation>;
+  } catch {
+    throw new Error("The AI returned a response that was not valid JSON.");
+  }
+  if (!parsed || typeof parsed !== "object") throw new Error("The AI returned an unsupported response format.");
   if (
     typeof parsed.reasoning !== "string" ||
     typeof parsed.suggestedWaterVolume !== "string" ||
     typeof parsed.optimalTimingWindow !== "string" ||
     typeof parsed.irrigationMethod !== "string" ||
-    typeof parsed.confidence !== "number"
+    typeof parsed.confidence !== "number" ||
+    !Number.isFinite(parsed.confidence) ||
+    !parsed.reasoning.trim() ||
+    !parsed.suggestedWaterVolume.trim() ||
+    !parsed.optimalTimingWindow.trim()
   ) {
     throw new Error("The AI recommendation did not include every required decision component.");
   }
   return {
-    reasoning: parsed.reasoning,
-    suggestedWaterVolume: parsed.suggestedWaterVolume,
-    optimalTimingWindow: parsed.optimalTimingWindow,
-    irrigationMethod: parsed.irrigationMethod,
+    reasoning: clip(parsed.reasoning, LIMITS.reasoning),
+    suggestedWaterVolume: clip(parsed.suggestedWaterVolume, LIMITS.suggestedWaterVolume),
+    optimalTimingWindow: clip(parsed.optimalTimingWindow, LIMITS.optimalTimingWindow),
+    irrigationMethod: clip(parsed.irrigationMethod, LIMITS.irrigationMethod),
     confidence: Math.max(0, Math.min(100, Math.round(parsed.confidence))),
   };
 }
@@ -57,7 +77,16 @@ export async function createAiRecommendation(userId: number, fieldId: number) {
   const summary = await getFieldSummary(userId, fieldId);
   if (!summary) return undefined;
   if (!summary.latestReading || !summary.latestStress) {
-    throw new Error("Record a current soil, temperature, and humidity reading before requesting a recommendation.");
+    throw new TRPCError({
+      code: "PRECONDITION_FAILED",
+      message: "Record a current soil, temperature, and humidity reading before requesting a recommendation.",
+    });
+  }
+  if (Date.now() - summary.latestReading.recordedAt.getTime() > READING_MAX_AGE_MS) {
+    throw new TRPCError({
+      code: "PRECONDITION_FAILED",
+      message: "The latest field reading is more than 48 hours old. Record a new reading before requesting a recommendation.",
+    });
   }
 
   const weather = await refreshFieldWeather(summary.field);

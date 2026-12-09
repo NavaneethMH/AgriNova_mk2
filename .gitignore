@@ -1,0 +1,23 @@
+# Dependencies & build output
+node_modules/
+dist/
+*.tsbuildinfo
+
+# Secrets — never commit these
+.env
+.env.*
+!.env.example
+.project-config.json
+
+# Local dev logs (contain session tokens and request bodies)
+.manus-logs/
+*.log
+
+# Editor / backup files
+*.bak
+.DS_Store
+
+# Python
+__pycache__/
+*.pyc
+.venv/

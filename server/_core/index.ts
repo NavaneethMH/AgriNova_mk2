@@ -10,15 +10,22 @@ import { createContext } from "./context";
 import { serveStatic, setupVite } from "./vite";
 import { sdk } from "./sdk";
 import { runDailyStressSummary } from "../agri/summaryJob";
+import { requireJsonForTrpcWrites, securityHeaders } from "./httpGuards";
 
 async function dailyStressSummaryHandler(req: express.Request, res: express.Response) {
+  let user;
   try {
-    const user = await sdk.authenticateRequest(req);
-    if (!user.isCron || !user.taskUid) return res.status(403).json({ error: "cron-only" });
+    user = await sdk.authenticateRequest(req);
+  } catch {
+    return res.status(401).json({ error: "unauthorized" });
+  }
+  if (!user.isCron || !user.taskUid) return res.status(403).json({ error: "cron-only" });
+  try {
     return res.json(await runDailyStressSummary(user.taskUid));
   } catch (error) {
-    const details = error instanceof Error ? { error: error.message, stack: error.stack } : { error: "Unknown scheduled task error" };
-    return res.status(500).json({ ...details, context: { url: req.originalUrl }, timestamp: new Date().toISOString() });
+    // Log the details on the server only; never send stack traces to the caller.
+    console.error("[Scheduled] daily-stress-summary failed", error);
+    return res.status(500).json({ error: "Scheduled task failed", timestamp: new Date().toISOString() });
   }
 }
 
@@ -44,15 +51,19 @@ async function findAvailablePort(startPort: number = 3000): Promise<number> {
 async function startServer() {
   const app = express();
   const server = createServer(app);
-  // Configure body parser with larger size limit for file uploads
-  app.use(express.json({ limit: "50mb" }));
-  app.use(express.urlencoded({ limit: "50mb", extended: true }));
+  app.disable("x-powered-by");
+  app.use(securityHeaders);
+  // The app has no file uploads; a field boundary with the max allowed vertices
+  // is well under 1 MB. A 50 MB limit only made memory-exhaustion attacks easier.
+  app.use(express.json({ limit: "1mb" }));
+  app.use(express.urlencoded({ limit: "1mb", extended: true }));
   registerStorageProxy(app);
   registerOAuthRoutes(app);
   app.post("/api/scheduled/daily-stress-summary", dailyStressSummaryHandler);
   // tRPC API
   app.use(
     "/api/trpc",
+    requireJsonForTrpcWrites,
     createExpressMiddleware({
       router: appRouter,
       createContext,

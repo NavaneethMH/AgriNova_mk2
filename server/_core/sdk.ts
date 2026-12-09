@@ -155,6 +155,13 @@ class SDKServer {
 
   private getSessionSecret() {
     const secret = ENV.cookieSecret;
+    // An empty or short secret would let anyone forge a session token for any
+    // user (including the admin owner), so refuse to sign or verify with one.
+    if (secret.length < MIN_SESSION_SECRET_LENGTH) {
+      throw new Error(
+        `JWT_SECRET must be set and at least ${MIN_SESSION_SECRET_LENGTH} characters long.`
+      );
+    }
     return new TextEncoder().encode(secret);
   }
 
@@ -217,6 +224,12 @@ class SDKServer {
         !isNonEmptyString(name)
       ) {
         console.warn("[Auth] Session payload missing required fields");
+        return null;
+      }
+
+      // Reject tokens minted for a different app that happens to share the secret.
+      if (ENV.appId && appId !== ENV.appId) {
+        console.warn("[Auth] Session token was issued for a different app");
         return null;
       }
 
@@ -321,6 +334,7 @@ class SDKServer {
 }
 
 const CRON_OPEN_ID_PREFIX = "cron_";
+const MIN_SESSION_SECRET_LENGTH = 16;
 
 /** Result of `sdk.authenticateRequest`. Cron callbacks set `isCron=true` and `taskUid`; see `/home/ubuntu/skills/webdev-periodic-updates/SKILL.md`. */
 export type AuthenticatedUser = User & {

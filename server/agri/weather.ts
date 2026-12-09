@@ -62,11 +62,12 @@ function normalizeWeather(payload: OpenMeteoResponse): FieldWeather {
   return {
     current: {
       observedAt: payload.current.time,
-      temperatureC: payload.current.temperature_2m,
-      humidityPercent: payload.current.relative_humidity_2m,
-      rainfallMm: payload.current.precipitation,
-      windSpeedKph: payload.current.wind_speed_10m,
-      weatherCode: payload.current.weather_code,
+      // The provider can send null for a missing value; the database columns are NOT NULL.
+      temperatureC: payload.current.temperature_2m ?? 0,
+      humidityPercent: payload.current.relative_humidity_2m ?? 0,
+      rainfallMm: payload.current.precipitation ?? 0,
+      windSpeedKph: payload.current.wind_speed_10m ?? 0,
+      weatherCode: payload.current.weather_code ?? 0,
     },
     forecast,
     forecastRainfallMm: forecast.slice(0, 2).reduce((total, day) => total + day.precipitationMm, 0),
@@ -82,7 +83,13 @@ export async function refreshFieldWeather(field: { id: number; latitude: number;
     timezone: "auto",
     forecast_days: "7",
   });
-  const response = await fetch(`https://api.open-meteo.com/v1/forecast?${query.toString()}`);
+  let response: Response;
+  try {
+    // Without a timeout a slow weather API would keep the request open indefinitely.
+    response = await fetch(`https://api.open-meteo.com/v1/forecast?${query.toString()}`, { signal: AbortSignal.timeout(10_000) });
+  } catch {
+    throw new Error("The weather service did not respond. Please try again shortly.");
+  }
   if (!response.ok) throw new Error("Unable to retrieve current weather for this field.");
   const weather = normalizeWeather((await response.json()) as OpenMeteoResponse);
 
@@ -100,6 +107,16 @@ export async function refreshFieldWeather(field: { id: number; latitude: number;
     });
   }
   return weather;
+}
+
+function parseForecast(value: string | null): ForecastDay[] {
+  if (!value) return [];
+  try {
+    const parsed = JSON.parse(value);
+    return Array.isArray(parsed) ? (parsed as ForecastDay[]) : [];
+  } catch {
+    return [];
+  }
 }
 
 export async function getStoredWeather(fieldId: number): Promise<FieldWeather | null> {
@@ -121,7 +138,7 @@ export async function getStoredWeather(fieldId: number): Promise<FieldWeather | 
       windSpeedKph: weather.windSpeedKph,
       weatherCode: 0,
     },
-    forecast: weather.forecastJson ? (JSON.parse(weather.forecastJson) as ForecastDay[]) : [],
+    forecast: parseForecast(weather.forecastJson),
     forecastRainfallMm: weather.forecastRainfallMm,
   };
 }
