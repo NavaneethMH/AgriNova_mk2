@@ -76,15 +76,35 @@ export function baselineIrrigationAdvice({
   areaHectares,
   forecastRainfallMm,
   irrigationMethod,
+  appliedSinceReadingMm = 0,
 }: {
   result: StressResult;
   areaHectares: number;
   forecastRainfallMm: number;
   irrigationMethod: string;
+  /**
+   * Water already applied AFTER the stress reading was taken. Without this,
+   * a farmer who just irrigated would be told to irrigate the full amount
+   * again — exactly the over-irrigation AgriNova is meant to prevent.
+   */
+  appliedSinceReadingMm?: number;
 }) {
   const deferForRain = result.level === "moderate" && forecastRainfallMm >= 8;
-  const depthMm = deferForRain ? 0 : result.level === "severe" ? 34 : result.level === "moderate" ? 22 : result.level === "mild" ? 10 : 0;
+  const neededMm = deferForRain ? 0 : result.level === "severe" ? 34 : result.level === "moderate" ? 22 : result.level === "mild" ? 10 : 0;
+  const appliedMm = Math.max(0, appliedSinceReadingMm);
+  const depthMm = Math.max(0, Math.round(neededMm - appliedMm));
+  const coveredByIrrigation = neededMm > 0 && depthMm === 0;
   const volumeLiters = Math.round(depthMm * areaHectares * 10_000);
+  const appliedNote = appliedMm >= 0.5 && neededMm > 0 ? ` About ${Math.round(appliedMm)} mm has already been applied since the last reading.` : "";
+  if (coveredByIrrigation) {
+    return {
+      reasoning: `The irrigation logged after the last reading already covers the estimated need.${appliedNote} Take a new reading once the water has soaked in before applying more.`,
+      suggestedWaterVolume: "No immediate application",
+      optimalTimingWindow: "Recently irrigated; take a new reading in 12–24 hours",
+      irrigationMethod,
+      confidence: result.confidence,
+    };
+  }
   const timing = deferForRain
     ? "Wait for forecast rain; reassess in 24 hours"
     : result.level === "severe"
@@ -106,7 +126,7 @@ export function baselineIrrigationAdvice({
           : "Current soil, weather, crop-stage, and irrigation signals indicate an optimal water-stress level.";
 
   return {
-    reasoning: reason,
+    reasoning: reason + appliedNote,
     suggestedWaterVolume: depthMm === 0 ? "No immediate application" : `${depthMm} mm (about ${volumeLiters.toLocaleString()} L)`,
     optimalTimingWindow: timing,
     irrigationMethod,

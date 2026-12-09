@@ -196,3 +196,15 @@ describe("self-crossing field boundaries", () => {
     expect(Date.now() - started).toBeLessThan(1_500);
   });
 });
+
+describe("readable validation errors", () => {
+  it("turns zod issues into one plain sentence", async () => {
+    const { z } = await import("zod");
+    const { friendlyZodMessage } = await import("./_core/friendlyErrors");
+    const schema = z.object({ humidityPercent: z.number().max(100), name: z.string().min(2) });
+    const big = schema.safeParse({ humidityPercent: 150, name: "ok" });
+    expect(friendlyZodMessage(big.error!)).toBe("Humidity percent must be at most 100.");
+    const short = schema.safeParse({ humidityPercent: 5, name: "a" });
+    expect(friendlyZodMessage(short.error!)).toBe("Name must be at least 2 characters.");
+  });
+});

@@ -4,8 +4,8 @@ import { alerts, recommendations, type StressLevel } from "../../drizzle/schema"
 import { invokeLLM } from "../_core/llm";
 import { getDb } from "../db";
 import { getFieldSummary } from "./repository";
-import { needsIrrigationReminder } from "./stressEngine";
-import { refreshFieldWeather } from "./weather";
+import { baselineIrrigationAdvice, needsIrrigationReminder } from "./stressEngine";
+import { getStoredWeather, refreshFieldWeather, type FieldWeather } from "./weather";
 
 type Recommendation = {
   reasoning: string;
@@ -89,7 +89,15 @@ export async function createAiRecommendation(userId: number, fieldId: number) {
     });
   }
 
-  const weather = await refreshFieldWeather(summary.field);
+  // Weather is helpful but not essential: if the weather service is down or
+  // rate-limited, use the last stored forecast instead of failing outright.
+  let weather: FieldWeather | null = null;
+  try {
+    weather = await refreshFieldWeather(summary.field);
+  } catch (error) {
+    console.warn("[Recommendation] weather refresh failed; using stored weather", error);
+    weather = await getStoredWeather(fieldId);
+  }
   const irrigation = summary.latestIrrigation;
   const prompt = {
     field: {
@@ -109,31 +117,39 @@ export async function createAiRecommendation(userId: number, fieldId: number) {
     latestIrrigation: irrigation
       ? { occurredAt: irrigation.occurredAt.toISOString(), durationMinutes: irrigation.durationMinutes, waterVolumeLiters: irrigation.waterVolumeLiters }
       : "No completed irrigation has been recorded.",
-    weather: {
-      current: weather.current,
-      nextTwoDays: weather.forecast.slice(0, 2),
-      forecastRainfallMm: weather.forecastRainfallMm,
-    },
+    weather: weather
+      ? { current: weather.current, nextTwoDays: weather.forecast.slice(0, 2), forecastRainfallMm: weather.forecastRainfallMm }
+      : "Weather data is currently unavailable.",
   };
 
-  const response = await invokeLLM({
-    max_tokens: 450,
-    response_format: { type: "json_schema", json_schema: { name: "irrigation_recommendation", strict: true, schema: recommendationSchema } },
-    messages: [
-      {
-        role: "system",
-        content:
-          "You are AgriNova's irrigation decision-support assistant. Give cautious, plain-language advice. You are not an autonomous controller and must not claim certainty beyond the supplied field data. Use weather outlook to avoid unnecessary irrigation before meaningful rain. Return only the required JSON object.",
+  // No AI configured (e.g. running locally) or the AI call fails: fall back to
+  // the built-in rule engine and SAY so (source = "rule"), instead of an error.
+  let recommendation: Recommendation;
+  let source: "llm" | "rule" = "llm";
+  try {
+    recommendation = await askLlm(prompt);
+  } catch (error) {
+    console.warn("[Recommendation] AI unavailable; using rule-based advice", error instanceof Error ? error.message : error);
+    source = "rule";
+    const advice = baselineIrrigationAdvice({
+      result: {
+        score: summary.latestStress.score,
+        level: summary.latestStress.riskLevel,
+        confidence: summary.latestStress.confidence,
+        factors: { soilMoisture: 0, temperature: 0, weather: 0, cropStage: 0, irrigationHistory: 0 },
       },
-      { role: "user", content: `Generate a field-specific irrigation recommendation from this input: ${JSON.stringify(prompt)}` },
-    ],
-  });
-  const recommendation = parseRecommendation(response.choices[0]?.message.content);
+      areaHectares: summary.field.areaHectares,
+      forecastRainfallMm: weather?.forecastRainfallMm ?? 0,
+      irrigationMethod: summary.field.irrigationMethod,
+      appliedSinceReadingMm: appliedSinceReadingMm(irrigation, summary.latestStress.recordedAt, summary.field.areaHectares),
+    });
+    recommendation = { ...advice, reasoning: `AI assistant unavailable — rule-based advice. ${advice.reasoning}`.slice(0, LIMITS.reasoning) };
+  }
   const db = await getDb();
   if (!db) throw new Error("The AgriNova data store is not available.");
   const [created] = await db
     .insert(recommendations)
-    .values({ fieldId, stressScoreId: summary.latestStress.id, ...recommendation, source: "llm" })
+    .values({ fieldId, stressScoreId: summary.latestStress.id, ...recommendation, source })
     .$returningId();
   if (shouldCreateIrrigationAlert(summary.latestStress.riskLevel, recommendation.optimalTimingWindow)) {
     const reminderCutoff = new Date(Date.now() - 12 * 60 * 60 * 1_000);
@@ -153,12 +169,38 @@ export async function createAiRecommendation(userId: number, fieldId: number) {
         fieldId,
         type: "irrigation",
         severity: summary.latestStress.riskLevel,
-        message: `AI irrigation reminder for ${summary.field.name}: ${recommendation.optimalTimingWindow}. Suggested application: ${recommendation.suggestedWaterVolume}.`,
+        message: `${source === "llm" ? "AI irrigation" : "Irrigation"} reminder for ${summary.field.name}: ${recommendation.optimalTimingWindow}. Suggested application: ${recommendation.suggestedWaterVolume}.`,
       });
     }
   }
   const [saved] = await db.select().from(recommendations).where(eq(recommendations.id, created.id)).limit(1);
-  return saved ?? recommendation;
+  return saved ?? { ...recommendation, source };
+}
+
+/** Depth (mm) of the latest irrigation if it happened after the stress reading. 1 mm over 1 ha = 10,000 L. */
+export function appliedSinceReadingMm(
+  irrigation: { occurredAt: Date; waterVolumeLiters: number } | null,
+  readingAt: Date,
+  areaHectares: number,
+) {
+  if (!irrigation || irrigation.occurredAt.getTime() <= readingAt.getTime() || areaHectares <= 0) return 0;
+  return irrigation.waterVolumeLiters / (areaHectares * 10_000);
+}
+
+async function askLlm(prompt: unknown): Promise<Recommendation> {
+  const response = await invokeLLM({
+    max_tokens: 450,
+    response_format: { type: "json_schema", json_schema: { name: "irrigation_recommendation", strict: true, schema: recommendationSchema } },
+    messages: [
+      {
+        role: "system",
+        content:
+          "You are AgriNova's irrigation decision-support assistant. Give cautious, plain-language advice. You are not an autonomous controller and must not claim certainty beyond the supplied field data. Use weather outlook to avoid unnecessary irrigation before meaningful rain. Return only the required JSON object.",
+      },
+      { role: "user", content: `Generate a field-specific irrigation recommendation from this input: ${JSON.stringify(prompt)}` },
+    ],
+  });
+  return parseRecommendation(response.choices[0]?.message.content);
 }
 
 export async function getLatestRecommendation(userId: number, fieldId: number) {

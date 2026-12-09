@@ -754,6 +754,35 @@ When important data is unavailable, recommendation confidence should be reduced.
 
 ---
 
+## Run Locally
+
+You need Node.js 22, pnpm and a MySQL-compatible database (MySQL, MariaDB or TiDB).
+
+1. Install packages: `pnpm install`
+2. Copy `.env.example` to `.env` and fill in at least:
+   - `DATABASE_URL=mysql://user:password@127.0.0.1:3306/agrinova`
+   - `JWT_SECRET=` a long random string (run `openssl rand -hex 24`)
+   - `VITE_APP_ID=agrinova-local`
+   - `LOCAL_DEV_LOGIN=true` (local sign-in page, see below)
+3. Create the tables: `pnpm db:push`
+4. Start: `pnpm dev`, then open http://localhost:3000
+
+**Without Manus services** (what works locally):
+
+| Feature | Locally | Needs |
+|---|---|---|
+| Sign in | Local sign-in page (type a name) | Manus OAuth for real accounts |
+| Map | Type field corners instead (latitude, longitude per line) | `VITE_GOOGLE_MAPS_API_KEY` or the Manus Forge keys for the interactive map |
+| AI recommendation | Falls back to rule-based advice, clearly labelled | `BUILT_IN_FORGE_API_URL` + `BUILT_IN_FORGE_API_KEY` |
+| Weather | Works (Open-Meteo, no key) | Internet access |
+| NDVI / NDWI | Simulated overlays, labelled "SIMULATED" | The satellite service for real Sentinel-2 data |
+
+The local sign-in only works when **all** of these are true: you run `pnpm dev`, `LOCAL_DEV_LOGIN=true` is set, and the request comes from the same computer. It never works in a production build.
+
+Tests: `pnpm test`. To also run the database tests, add `TEST_DATABASE_URL=mysql://...` (a database with the tables already created).
+
+---
+
 ## Project Structure
 
 The implementation plan recommends a monorepo structure:

@@ -39,10 +39,14 @@ export function getSessionCookieOptions(
   //       ? hostname
   //       : undefined;
 
+  const secure = isSecureRequest(req);
   return {
     httpOnly: true,
     path: "/",
-    sameSite: "none",
-    secure: isSecureRequest(req),
+    // Browsers silently DROP a SameSite=None cookie that isn't Secure, so on
+    // plain http (e.g. http://localhost) login would never stick. Use Lax there.
+    // On https keep None, which the Manus preview iframe needs.
+    sameSite: secure ? "none" : "lax",
+    secure,
   };
 }

@@ -48,3 +48,23 @@ describe("AgriNova stress engine", () => {
     expect(needsIrrigationReminder("moderate", "Wait for forecast rain; reassess in 24 hours")).toBe(false);
   });
 });
+
+describe("advice after a recent irrigation", () => {
+  const severe = { score: 87, level: "severe" as const, confidence: 90, factors: { soilMoisture: 0, temperature: 0, weather: 0, cropStage: 0, irrigationHistory: 0 } };
+  it("subtracts water applied since the reading", () => {
+    const advice = baselineIrrigationAdvice({ result: severe, areaHectares: 1, forecastRainfallMm: 0, irrigationMethod: "drip", appliedSinceReadingMm: 20 });
+    expect(advice.suggestedWaterVolume).toContain("14 mm");
+    expect(advice.reasoning).toContain("20 mm has already been applied");
+  });
+  it("stops recommending water when the need is already covered", () => {
+    const advice = baselineIrrigationAdvice({ result: severe, areaHectares: 1, forecastRainfallMm: 0, irrigationMethod: "drip", appliedSinceReadingMm: 40 });
+    expect(advice.suggestedWaterVolume).toBe("No immediate application");
+    expect(needsIrrigationReminder("severe", advice.optimalTimingWindow)).toBe(false);
+  });
+  it("only counts irrigation that happened after the reading", async () => {
+    const { appliedSinceReadingMm } = await import("./recommendations");
+    const reading = new Date("2026-06-10T08:00:00Z");
+    expect(appliedSinceReadingMm({ occurredAt: new Date("2026-06-10T09:00:00Z"), waterVolumeLiters: 250_000 }, reading, 2.5)).toBe(10);
+    expect(appliedSinceReadingMm({ occurredAt: new Date("2026-06-10T07:00:00Z"), waterVolumeLiters: 250_000 }, reading, 2.5)).toBe(0);
+  });
+});

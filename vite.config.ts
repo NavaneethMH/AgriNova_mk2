@@ -3,7 +3,7 @@ import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
 import fs from "node:fs";
 import path from "node:path";
-import { defineConfig, type Plugin, type ViteDevServer } from "vite";
+import { defineConfig, loadEnv, type Plugin, type ViteDevServer } from "vite";
 import { vitePluginManusRuntime } from "vite-plugin-manus-runtime";
 
 // =============================================================================
@@ -150,7 +150,25 @@ function vitePluginManusDebugCollector(): Plugin {
   };
 }
 
-const plugins = [react(), tailwindcss(), jsxLocPlugin(), vitePluginManusRuntime(), vitePluginManusDebugCollector()];
+/**
+ * Adds the Umami analytics script only when it is configured. Hard-coding it in
+ * index.html made every page request "%VITE_ANALYTICS_ENDPOINT%/umami" (a 400
+ * error) whenever the variables were missing, e.g. when running locally.
+ */
+function analyticsPlugin(): Plugin {
+  return {
+    name: "agrinova-analytics",
+    transformIndexHtml() {
+      const env = loadEnv(process.env.NODE_ENV ?? "development", PROJECT_ROOT, "VITE_");
+      const endpoint = env.VITE_ANALYTICS_ENDPOINT;
+      const websiteId = env.VITE_ANALYTICS_WEBSITE_ID;
+      if (!endpoint || !websiteId) return [];
+      return [{ tag: "script", attrs: { defer: true, src: `${endpoint.replace(/\/$/, "")}/umami`, "data-website-id": websiteId }, injectTo: "body" }];
+    },
+  };
+}
+
+const plugins = [react(), tailwindcss(), jsxLocPlugin(), vitePluginManusRuntime(), vitePluginManusDebugCollector(), analyticsPlugin()];
 
 export default defineConfig({
   plugins,

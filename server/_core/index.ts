@@ -11,6 +11,7 @@ import { serveStatic, setupVite } from "./vite";
 import { sdk } from "./sdk";
 import { runDailyStressSummary } from "../agri/summaryJob";
 import { requireJsonForTrpcWrites, securityHeaders } from "./httpGuards";
+import { registerDevLoginRoutes } from "./devLogin";
 
 async function dailyStressSummaryHandler(req: express.Request, res: express.Response) {
   let user;
@@ -59,6 +60,7 @@ async function startServer() {
   app.use(express.urlencoded({ limit: "1mb", extended: true }));
   registerStorageProxy(app);
   registerOAuthRoutes(app);
+  registerDevLoginRoutes(app);
   app.post("/api/scheduled/daily-stress-summary", dailyStressSummaryHandler);
   // tRPC API
   app.use(

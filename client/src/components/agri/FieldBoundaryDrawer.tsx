@@ -1,7 +1,7 @@
 import { Button } from "@/components/ui/button";
 import { MapView } from "@/components/Map";
-import { appendBoundaryPoint, pointsFromBoundary, toFeatureBoundary, type BoundaryPosition, type FieldBoundary } from "./fieldBoundary";
-import { Crosshair, Eraser, Undo2 } from "lucide-react";
+import { appendBoundaryPoint, cornersToText, parseCornerText, pointsFromBoundary, toFeatureBoundary, type BoundaryPosition, type FieldBoundary } from "./fieldBoundary";
+import { Crosshair, Eraser, Keyboard, Undo2 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 
 export type { FieldBoundary } from "./fieldBoundary";
@@ -23,6 +23,12 @@ export function FieldBoundaryDrawer({ boundary, initialCenter, onChange }: Field
   const [points, setPoints] = useState(() => pointsFromBoundary(boundary));
   const [isLocating, setIsLocating] = useState(false);
   const [locationMessage, setLocationMessage] = useState("");
+  // Typing corners works without the map (no API key, offline, or a farmer
+  // reading coordinates off a phone GPS). It opens by itself if the map fails.
+  const [manualOpen, setManualOpen] = useState(false);
+  const [mapError, setMapError] = useState<string | null>(null);
+  const [cornerText, setCornerText] = useState(() => cornersToText(pointsFromBoundary(boundary)));
+  const [cornerError, setCornerError] = useState("");
 
   const drawGeometry = useCallback((map: google.maps.Map, currentPoints: BoundaryPosition[]) => {
     polygonRef.current?.setMap(null);
@@ -76,6 +82,21 @@ export function FieldBoundaryDrawer({ boundary, initialCenter, onChange }: Field
     if (storedPoints.length >= 3 && JSON.stringify(storedPoints) !== JSON.stringify(points)) setPoints(storedPoints);
   }, [boundary, points]);
 
+  function applyCornerText() {
+    const parsed = parseCornerText(cornerText);
+    if ("error" in parsed) {
+      setCornerError(parsed.error);
+      return;
+    }
+    setCornerError("");
+    applyPoints(parsed.points);
+  }
+
+  const handleMapError = useCallback((message: string) => {
+    setMapError(message);
+    setManualOpen(true);
+  }, []);
+
   function centerOnBrowserLocation() {
     if (!navigator.geolocation) {
       setLocationMessage("Location services are unavailable in this browser. Pan the map manually and draw the field boundary.");
@@ -101,10 +122,16 @@ export function FieldBoundaryDrawer({ boundary, initialCenter, onChange }: Field
   const center = initialCenter ? { lat: initialCenter.latitude, lng: initialCenter.longitude } : worldCenter;
   return <div className="grid gap-3">
     <div className="flex flex-wrap items-start justify-between gap-3">
-      <div><p className="text-sm font-medium text-[#254334]">Field boundary</p><p className="mt-0.5 text-xs text-[#61736a]">Click around the edge of the field. Three or more points create a saved GeoJSON polygon.</p></div>
-      <div className="flex flex-wrap gap-2"><Button type="button" variant="outline" size="sm" className="border-[#cddbd0] text-[#1e5a3c] hover:bg-[#eff7f0]" onClick={centerOnBrowserLocation} disabled={isLocating}><Crosshair className="h-3.5 w-3.5" /> {isLocating ? "Locating…" : "Centre on me"}</Button><Button type="button" variant="outline" size="sm" aria-label="Undo the latest boundary point" onClick={() => applyPoints(points.slice(0, -1))} disabled={!points.length}><Undo2 className="h-3.5 w-3.5" /> Undo</Button><Button type="button" variant="outline" size="sm" aria-label="Clear the field boundary" className="text-[#a14332] hover:bg-[#fff1ee] hover:text-[#a14332]" onClick={() => applyPoints([])} disabled={!points.length}><Eraser className="h-3.5 w-3.5" /> Clear</Button></div>
+      <div><p className="text-sm font-medium text-[#254334]">Field boundary</p><p className="mt-0.5 text-xs text-[#61736a]">{mapError ? "Type the corners of the field below." : "Click around the edge of the field, or type the corners. Three or more points create a saved GeoJSON polygon."}</p></div>
+      <div className="flex flex-wrap gap-2"><Button type="button" variant="outline" size="sm" aria-pressed={manualOpen} onClick={() => setManualOpen(open => !open)}><Keyboard className="h-3.5 w-3.5" /> Type corners</Button><Button type="button" variant="outline" size="sm" className="border-[#cddbd0] text-[#1e5a3c] hover:bg-[#eff7f0]" onClick={centerOnBrowserLocation} disabled={isLocating || Boolean(mapError)}><Crosshair className="h-3.5 w-3.5" /> {isLocating ? "Locating…" : "Centre on me"}</Button><Button type="button" variant="outline" size="sm" aria-label="Undo the latest boundary point" onClick={() => applyPoints(points.slice(0, -1))} disabled={!points.length}><Undo2 className="h-3.5 w-3.5" /> Undo</Button><Button type="button" variant="outline" size="sm" aria-label="Clear the field boundary" className="text-[#a14332] hover:bg-[#fff1ee] hover:text-[#a14332]" onClick={() => applyPoints([])} disabled={!points.length}><Eraser className="h-3.5 w-3.5" /> Clear</Button></div>
     </div>
-    <div className="overflow-hidden rounded-xl border border-[#bfd3c3] bg-[#eef5ef]"><MapView className="h-72" initialCenter={center} initialZoom={initialCenter ? 15 : 2} onMapReady={handleMapReady} /></div>
+    <div className="overflow-hidden rounded-xl border border-[#bfd3c3] bg-[#eef5ef]"><MapView className={mapError ? "h-auto" : "h-72"} initialCenter={center} initialZoom={initialCenter ? 15 : 2} onMapReady={handleMapReady} onMapError={handleMapError} fallback={<p className="p-3 text-xs leading-5 text-[#7a5a1e]" role="status">The map could not be shown ({mapError}). You can still save the field by typing its corners.</p>} /></div>
+    {manualOpen ? <div className="grid gap-2 rounded-xl border border-[#dce6dc] bg-white p-3">
+      <label htmlFor="field-corners" className="text-xs font-medium text-[#254334]">Corners, one per line: latitude, longitude</label>
+      <textarea id="field-corners" className="min-h-28 rounded-lg border border-[#cfd8cf] p-2 font-mono text-xs" placeholder={"12.9716, 77.5946\n12.9716, 77.5960\n12.9705, 77.5960\n12.9705, 77.5946"} value={cornerText} onChange={event => setCornerText(event.target.value)} />
+      {cornerError ? <p className="text-xs text-[#a14332]" role="alert">{cornerError}</p> : null}
+      <div><Button type="button" size="sm" className="bg-[#2D6A4F] text-white hover:bg-[#1b4332]" onClick={applyCornerText}>Use these corners</Button></div>
+    </div> : null}
     <p className={`min-h-5 text-xs ${complete ? "text-[#2D6A4F]" : "text-[#64766b]"}`} role="status">{complete ? `Boundary complete: ${points.length} vertices will be stored as GeoJSON.` : `${points.length}/3 boundary vertices selected.`}</p>
     {locationMessage ? <p className="text-xs leading-5 text-[#a14332]" role="status">{locationMessage}</p> : null}
   </div>;
